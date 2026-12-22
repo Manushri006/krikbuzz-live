@@ -470,6 +470,7 @@ def chase_info(mid: str, sb: Optional[dict] = None, prev_sb_cache: Optional[dict
     inn = int(sb.get("innings", 0))
     if inn < 1:
         return {
+            "innings": 0,
             "cycle": 1,
             "inningsInCycle": 0,
             "totalBalls": TOTAL_INNINGS_BALLS,
@@ -529,6 +530,7 @@ def chase_info(mid: str, sb: Optional[dict] = None, prev_sb_cache: Optional[dict
         result = f"Innings {inn} completed on {sb['runs']}/{sb['wickets']}."
 
     return {
+        "innings": inn,
         "cycle": cyc,
         "inningsInCycle": iic,
         "totalBalls": TOTAL_INNINGS_BALLS,
@@ -1223,6 +1225,14 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+@app.middleware("http")
+async def _no_stale_app_shell(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path in ("/", "/static/app.js", "/static/styles.css"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

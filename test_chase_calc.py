@@ -278,3 +278,95 @@ console.log("FRONTEND_CHASE_SYNC_OK");
     res = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=15)
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "FRONTEND_CHASE_SYNC_OK" in res.stdout
+
+
+def test_exact_199_4_to_43_1_at_4_3_and_cache_busting():
+    reset_state()
+    with TestClient(A.app) as c:
+        # 1. Verify app shell serves no-cache + versioned assets + network-first SW v4
+        idx = c.get("/")
+        assert idx.status_code == 200
+        assert idx.headers.get("cache-control") == "no-cache"
+        assert "/static/app.js?v=4" in idx.text
+        assert "/static/styles.css?v=4" in idx.text
+        assert c.get("/static/app.js").headers.get("cache-control") == "no-cache"
+        assert c.get("/static/styles.css").headers.get("cache-control") == "no-cache"
+        sw_txt = c.get("/sw.js").text
+        assert "krikbuzz-live-v4" in sw_txt
+        assert 'cache: "no-cache"' in sw_txt
+
+        # 2. Seed first innings: 199/4 in 20.0 overs (120 legal balls)
+        runs_left = 199
+        wkts_left = 4
+        for i in range(120):
+            is_w = wkts_left > 0 and i in (15, 45, 75, 105)
+            if is_w:
+                wkts_left -= 1
+                r = 0
+            elif i == 119:
+                r = runs_left
+            elif runs_left >= 2 and i < 83:
+                r = 2
+            else:
+                r = 1 if runs_left > 0 else 0
+            runs_left -= r
+            A.deliver("demo", 1, A.BAT[0], A.BOWL[i % len(A.BOWL)], r, "", 0, is_w)
+        sb1 = A.scoreboard("demo", 1)
+        assert sb1["runs"] == 199 and sb1["wickets"] == 4 and sb1["legalBalls"] == 120
+
+        # 3. Connect WS across innings transition (1 -> 2), bowl 4.0 (29/0) then 4.1..4.3 (43/1)
+        with c.websocket_connect("/ws?matchId=demo&since=119") as ws:
+            end_inn1 = ws.receive_json()
+            assert end_inn1["type"] == "ball" and end_inn1["innings"] == 1
+            assert end_inn1["chase"]["innings"] == 1 and end_inn1["chase"]["target"] == 200
+            assert end_inn1["chase"]["runsNeeded"] is None
+
+            # Innings 2: 24 legal balls -> 29/0 at 4.0 overs
+            for i in range(24):
+                r = 2 if i < 5 else 1  # 5*2 + 19*1 = 29
+                A.deliver("demo", 2, "Rohit", "Starc", r, "", 0, False)
+
+            seen_40 = None
+            for _ in range(40):
+                ev = ws.receive_json()
+                if ev.get("type") == "ball" and ev["score"]["legalBalls"] == 24:
+                    seen_40 = ev
+                    break
+            assert seen_40 is not None
+            assert seen_40["innings"] == 2 and seen_40["chase"]["innings"] == 2
+            assert seen_40["score"]["runs"] == 29 and seen_40["score"]["overs"] == "4.0"
+            assert seen_40["chase"]["target"] == 200
+            assert seen_40["chase"]["runsNeeded"] == 171
+            assert seen_40["chase"]["ballsRemaining"] == 96
+
+            # Balls 4.1, 4.2, 4.3 -> +14 runs, +1 wicket = 43/1 at 4.3 (27 legal balls)
+            A.deliver("demo", 2, "Rohit", "Starc", 6, "", 0, False)   # 35/0 (4.1)
+            A.deliver("demo", 2, "Rohit", "Starc", 6, "", 0, False)   # 41/0 (4.2)
+            A.deliver("demo", 2, "Rohit", "Starc", 2, "", 0, True)    # 43/1 (4.3)
+
+            balls_after = []
+            while len(balls_after) < 3:
+                ev = ws.receive_json()
+                if ev.get("type") == "ball" and ev["score"]["legalBalls"] >= 25:
+                    balls_after.append(ev)
+
+            b43 = balls_after[-1]
+            assert b43["innings"] == 2
+            assert b43["score"]["runs"] == 43
+            assert b43["score"]["wickets"] == 1
+            assert b43["score"]["overs"] == "4.3"
+            assert b43["score"]["legalBalls"] == 27
+            assert b43["chase"]["innings"] == 2
+            assert b43["chase"]["target"] == 200
+            assert b43["chase"]["runsNeeded"] == 157
+            assert b43["chase"]["ballsRemaining"] == 93
+            assert b43["chase"]["requiredRunRate"] == 10.13
+
+        # 4. Scorecard endpoint matches WS ball 4.3 exactly
+        sc = c.get("/api/matches/demo/scorecard").json()
+        assert sc["scoreboard"]["runs"] == 43 and sc["scoreboard"]["wickets"] == 1
+        assert sc["scoreboard"]["overs"] == "4.3" and sc["scoreboard"]["legalBalls"] == 27
+        assert sc["target"] == 200
+        assert sc["runsNeeded"] == 157
+        assert sc["ballsRemaining"] == 93
+        assert sc["requiredRunRate"] == 10.13

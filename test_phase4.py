@@ -88,7 +88,7 @@ def test_pwa_png_icons_manifest_and_sw_v3():
         assert srcs["/icon-512.png"] == "512x512"
 
         sw = (Path(__file__).parent / "static" / "sw.js").read_text(encoding="utf-8")
-        assert "krikbuzz-live-v3" in sw
+        assert "krikbuzz-live-v4" in sw
         assert '"/icon-192.png"' in sw
         assert '"/icon-512.png"' in sw
 

@@ -1,8 +1,8 @@
-const CACHE_NAME = "krikbuzz-live-v3";
+const CACHE_NAME = "krikbuzz-live-v4";
 const APP_SHELL = [
   "/",
-  "/static/styles.css",
-  "/static/app.js",
+  "/static/styles.css?v=4",
+  "/static/app.js?v=4",
   "/icon.svg",
   "/icon-192.png",
   "/icon-512.png",
@@ -53,7 +53,29 @@ self.addEventListener("fetch", (event) => {
 
   if (url.pathname.startsWith("/api/") || url.pathname === "/ws") return;
 
-  // Cache-first with background refresh for app shell
+  // Network-first for HTML/JS/CSS/manifest so deployed fixes take effect immediately,
+  // falling back to CacheStorage only when offline.
+  const isAppShellCode =
+    url.pathname === "/" ||
+    url.pathname === "/manifest.webmanifest" ||
+    url.pathname.endsWith(".js") ||
+    url.pathname.endsWith(".css");
+  if (isAppShellCode) {
+    event.respondWith(
+      fetch(request, { cache: "no-cache" })
+        .then((res) => {
+          if (res.ok) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+          }
+          return res;
+        })
+        .catch(() => caches.match(request))
+    );
+    return;
+  }
+
+  // Cache-first with background refresh for static binary icons
   event.respondWith(
     caches.match(request).then((cached) => {
       const fetchPromise = fetch(request)

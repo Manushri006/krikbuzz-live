@@ -164,7 +164,7 @@ function renderTargetBanner() {
   if (!targetLine) return;
   const ch = state.chase;
   const sb = state.scoreboard || {};
-  if (!ch) {
+  if (!ch || (ch.innings != null && sb.innings != null && ch.innings > 0 && sb.innings > 0 && ch.innings !== sb.innings)) {
     targetLine.hidden = true;
     return;
   }
@@ -313,6 +313,7 @@ function renderScorecardTables(sc) {
     if (typeof sc.cycle === "number") state.cycle = sc.cycle;
     if (typeof sc.inningsInCycle === "number") state.inningsInCycle = sc.inningsInCycle;
     state.chase = {
+      innings: sc.scoreboard?.innings ?? null,
       cycle: sc.cycle ?? state.cycle,
       inningsInCycle: sc.inningsInCycle ?? state.inningsInCycle,
       totalBalls: sc.totalBalls ?? 120,
@@ -558,6 +559,7 @@ function ingestBall(msg, isLive = true) {
     state.ballsBySeq.delete(removed.seq);
   }
   if (msg.seq > state.lastSeq) state.lastSeq = msg.seq;
+  const prevInnings = state.scoreboard?.innings ?? 0;
   if (msg.score) {
     state.scoreboard = { innings: msg.innings, ...msg.score };
   }
@@ -565,6 +567,9 @@ function ingestBall(msg, isLive = true) {
     state.chase = msg.chase;
     if (typeof msg.chase.cycle === "number") state.cycle = msg.chase.cycle;
     if (typeof msg.chase.inningsInCycle === "number") state.inningsInCycle = msg.chase.inningsInCycle;
+  } else if (prevInnings && prevInnings !== msg.innings) {
+    // Never carry chase state from a previous innings when ball.chase is absent
+    state.chase = null;
   } else if (state.chase && state.chase.target != null && state.chase.inningsInCycle === 2 && msg.score) {
     // Fallback for older cached/minimal ball payloads: use integer legalBalls, never decimal overs
     const totalBalls = Number.isInteger(state.chase.totalBalls) ? state.chase.totalBalls : 120;
@@ -572,6 +577,7 @@ function ingestBall(msg, isLive = true) {
     const ballsLeft = Math.max(0, totalBalls - Number(msg.score.legalBalls ?? 0));
     state.chase = {
       ...state.chase,
+      innings: msg.innings,
       runsNeeded: need,
       ballsRemaining: ballsLeft,
       requiredRunRate: need === 0 ? 0 : (ballsLeft > 0 ? Number(((need * 6) / ballsLeft).toFixed(2)) : null),
@@ -1176,7 +1182,10 @@ if (!SpeechRec) {
 
 // ---------------------------------------------------------------- Service Worker & Init
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  navigator.serviceWorker
+    .register("/sw.js", { updateViaCache: "none" })
+    .then((reg) => reg.update().catch(() => {}))
+    .catch(() => {});
 }
 
 (async function init() {
