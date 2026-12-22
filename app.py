@@ -26,6 +26,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 import urllib.request
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
@@ -1477,36 +1478,74 @@ async def lb(mid: str):
 
 # ---------------------------------------------------------------- Fan Chat & Moderation
 LEET = str.maketrans({
-    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i"
+    "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b",
+    "@": "a", "$": "s", "!": "i", "|": "i",
 })
+ZERO_WIDTH = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
+SPACED_LETTERS = re.compile(r"(?<![a-z])(?:[a-z][\s._*\-]+){2,}[a-z](?![a-z])")
 MASKED_PATTERNS = [
     re.compile(r"\bf[\W_]*[u*@#]+[\W_]*c[\W_]*k", re.I),
     re.compile(r"\bs[\W_]*h[\W_]*[i1!*]+[\W_]*t", re.I),
     re.compile(r"\bb[\W_]*[i1!*]+[\W_]*t[\W_]*c[\W_]*h", re.I),
     re.compile(r"\ba[\W_]*[s$*]+[\W_]*[s$*]+[\W_]*h[\W_]*[o0*]+[\W_]*l[\W_]*e", re.I),
     re.compile(r"\bc[\W_]*[u*]+[\W_]*n[\W_]*t", re.I),
+    re.compile(r"\b[i1!*|][\W_]*d[\W_]*[i1!*|][\W_]*[o0*][\W_]*t", re.I),
+    re.compile(r"\bm[\W_]*[o0*][\W_]*r[\W_]*[o0*][\W_]*n", re.I),
+    re.compile(r"\bs[\W_]*t[\W_]*[u*]+[\W_]*p[\W_]*[i1!*|][\W_]*d", re.I),
+    re.compile(r"\bd[\W_]*[i1!*|][\W_]*c[\W_]*k", re.I),
+    re.compile(r"\bs[\W_]*t[\W_]*f[\W_]*u\b", re.I),
 ]
 STEMS = [
     "fuck", "shit", "bitch", "bastard", "asshole", "cunt", "slut", "whore",
     "madarchod", "bhenchod", "chutiya", "bsdk", "nigg", "faggot", "retard",
+    "idiot", "moron", "dumbass", "dickhead", "dipshit", "jackass", "bullshit",
+    "scumbag", "douche", "prick", "stfu", "loser",
 ]
-THREATS = re.compile(r"kill (yourself|urself)|\bkys\b|go die|i will (kill|hurt) you|rape")
+EXACT_INSULTS = {"jerk", "dick", "twat", "wanker", "dumb", "stupid"}
+DIRECTED_INSULTS = re.compile(
+    r"\b(?:u|you|ur|youre|you\s+re)\s+"
+    r"(?:(?:r|are|is|re|such|so|very|really|totally|literally|just|freaking|effing|a|an|the)\s+)+"
+    r"(?:idiot\w*|moron\w*|stupid|dumb\w*|loser\w*|clown\w*|jerk\w*|trash|garbage|pathetic|"
+    r"worthless|useless|fool\w*|brainless|scum\w*|dick\w*|prick\w*|suck\w*)\b"
+    r"|\b(?:u|you)\s+(?:suck|stink)\b"
+    r"|\b(?:shut\s+(?:the\s+\w+\s+)?up|stfu|gtfo|piece\s+of\s+sh\w+|son\s+of\s+a\s+b\w+)\b"
+)
+THREATS = re.compile(r"kill\s+(yourself|urself)|\bkys\b|go\s+die|i\s+will\s+(kill|hurt)\s+you|\brape\b")
+
+
+def _normalize_for_mod(text: str) -> tuple[str, str]:
+    cleaned = ZERO_WIDTH.sub("", text)
+    deacc = "".join(ch for ch in unicodedata.normalize("NFKD", cleaned) if not unicodedata.combining(ch))
+    raw = deacc.lower().translate(LEET)
+    # Variant 1: preserve double letters (e.g. "asshole"), collapse 3+ repeats
+    v1 = re.sub(r"(.)\1{2,}", r"\1\1", raw)
+    # Variant 2: collapse all repeats (catches "iiidddiiiooot" -> "idiot")
+    v2 = re.sub(r"(.)\1+", r"\1", raw)
+    # Join spaced/punctuated single-letter obfuscations like "i d i o t" or "i.d.i.o.t"
+    v1 = SPACED_LETTERS.sub(lambda m: re.sub(r"[\s._*\-]+", "", m.group(0)), v1)
+    v2 = SPACED_LETTERS.sub(lambda m: re.sub(r"[\s._*\-]+", "", m.group(0)), v2)
+    return v1, v2
 
 
 def heuristic_abusive(text: str) -> bool:
-    raw = text.lower()
-    if any(p.search(raw) for p in MASKED_PATTERNS):
+    stripped = ZERO_WIDTH.sub("", text).lower()
+    if any(p.search(stripped) for p in MASKED_PATTERNS):
         return True
-    n = re.sub(r"(.)\1{2,}", r"\1\1", raw.translate(LEET))
-    toks = re.findall(r"[a-z]+", n)
-    if THREATS.search(n):
-        return True
-    # Word-boundary aware stem matching avoids Scunthorpe/Essex/class false positives
-    return any(
-        (s in t) if len(s) >= 6 else (t.startswith(s) or t.endswith(s))
-        for t in toks
-        for s in STEMS
-    )
+    v1, v2 = _normalize_for_mod(text)
+    for variant in (v1, v2):
+        if THREATS.search(variant) or DIRECTED_INSULTS.search(variant):
+            return True
+        toks = re.findall(r"[a-z]+", variant)
+        if any(t in EXACT_INSULTS for t in toks):
+            return True
+        # Word-boundary aware stem matching avoids Scunthorpe/Essex/class false positives
+        if any(
+            (s in t) if len(s) >= 6 else (t.startswith(s) or t.endswith(s))
+            for t in toks
+            for s in STEMS
+        ):
+            return True
+    return False
 
 
 async def abusive(text: str) -> bool:

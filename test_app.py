@@ -242,8 +242,10 @@ def test_innings_rollover_by_wickets_and_summary():
         assert A.scoreboard("demo")["innings"] == 2
 
 
-def test_innings_rollover_by_120_legal_balls():
+def test_innings_rollover_by_120_legal_balls(monkeypatch):
     reset_state()
+    # Deterministic legal delivery (avoids random 6% wide/no-ball on innings 2 ball 1)
+    monkeypatch.setattr(A.random, "random", lambda: 0.5)
     with TestClient(A.app) as c:
         for i in range(120):
             A.deliver("demo", 1, "Kohli", "Cummins", 1, "", 0, False)
