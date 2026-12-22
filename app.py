@@ -63,6 +63,7 @@ SIM_INTERVAL = min(max(float(os.getenv("SIM_INTERVAL", "2.0")), 0.1), 3.0)
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 BUCKETS = ["0-5", "6-10", "11+"]
 OVERS = 20
+TOTAL_INNINGS_BALLS = OVERS * 6
 MAX_INNINGS = int(os.getenv("MAX_INNINGS", "2"))
 DEMO_MATCH_ID = "demo"
 DEMO_CYCLE = os.getenv("DEMO_CYCLE", "1") == "1"
@@ -462,7 +463,86 @@ def _llm_configured() -> bool:
     return bool((os.getenv("LLM_URL") and os.getenv("LLM_KEY")) or os.getenv("GEMINI_API_KEY"))
 
 
-def ball_msg(r) -> dict:
+def chase_info(mid: str, sb: Optional[dict] = None, prev_sb_cache: Optional[dict] = None) -> dict:
+    """Authoritative chase state derived strictly from integer legalBalls and runs."""
+    if sb is None:
+        sb = scoreboard(mid)
+    inn = int(sb.get("innings", 0))
+    if inn < 1:
+        return {
+            "cycle": 1,
+            "inningsInCycle": 0,
+            "totalBalls": TOTAL_INNINGS_BALLS,
+            "target": None,
+            "runsNeeded": None,
+            "ballsRemaining": None,
+            "requiredRunRate": None,
+            "result": None,
+        }
+
+    cyc = _cycle_of(inn)
+    iic = _innings_in_cycle(inn)
+    prev_inn = inn - 1 if iic == 2 else None
+    target = None
+    prev_sb = None
+    if iic == 2 and MAX_INNINGS >= 2 and prev_inn >= 1:
+        if prev_sb_cache is not None and prev_inn in prev_sb_cache:
+            prev_sb = prev_sb_cache[prev_inn]
+        else:
+            has_prev = db.execute(
+                "SELECT 1 FROM balls WHERE match_id=? AND innings=? LIMIT 1", (mid, prev_inn)
+            ).fetchone()
+            prev_sb = scoreboard(mid, prev_inn) if has_prev else None
+            if prev_sb_cache is not None:
+                prev_sb_cache[prev_inn] = prev_sb
+        if prev_sb and ended(prev_sb):
+            target = int(prev_sb["runs"]) + 1
+    elif iic == 1 and MAX_INNINGS >= 2 and ended(sb):
+        target = int(sb["runs"]) + 1
+
+    runs_needed = None
+    balls_rem = None
+    rrr = None
+    result = None
+
+    if iic == 2 and target is not None:
+        cur_runs = int(sb["runs"])
+        cur_legal = int(sb["legalBalls"])
+        runs_needed = max(0, target - cur_runs)
+        balls_rem = max(0, TOTAL_INNINGS_BALLS - cur_legal)
+        if runs_needed == 0:
+            rrr = 0.0
+        elif balls_rem > 0:
+            rrr = round(runs_needed * 6 / balls_rem, 2)
+        else:
+            rrr = None
+        if cur_runs >= target or ended(sb):
+            if cur_runs > int(prev_sb["runs"]):
+                wkts_left = max(0, 10 - int(sb["wickets"]))
+                result = f"Chasing side won by {wkts_left} wicket{'s' if wkts_left != 1 else ''} (target {target})."
+            elif cur_runs < int(prev_sb["runs"]):
+                margin = int(prev_sb["runs"]) - cur_runs
+                result = f"Defending side won by {margin} run{'s' if margin != 1 else ''}."
+            else:
+                result = f"Match tied at {cur_runs}."
+    elif iic >= MAX_INNINGS and ended(sb):
+        result = f"Innings {inn} completed on {sb['runs']}/{sb['wickets']}."
+
+    return {
+        "cycle": cyc,
+        "inningsInCycle": iic,
+        "totalBalls": TOTAL_INNINGS_BALLS,
+        "target": target,
+        "runsNeeded": runs_needed,
+        "ballsRemaining": balls_rem,
+        "requiredRunRate": rrr,
+        "result": result,
+    }
+
+
+def ball_msg(r, prev_sb_cache: Optional[dict] = None) -> dict:
+    score = fmt_score(r["cr"], r["cw"], r["cl"])
+    sb = {"innings": r["innings"], **score}
     return {
         "type": "ball",
         "seq": r["seq"],
@@ -478,7 +558,8 @@ def ball_msg(r) -> dict:
         "wicket": bool(r["wicket"]),
         "legal": bool(r["legal"]),
         "commentary": r["commentary"],
-        "score": fmt_score(r["cr"], r["cw"], r["cl"]),
+        "score": score,
+        "chase": chase_info(r["match_id"], sb, prev_sb_cache=prev_sb_cache),
         "ts": r["ts"],
     }
 
@@ -487,7 +568,8 @@ def balls_since(mid: str, since: int) -> list[dict]:
     rows = db.execute(
         "SELECT * FROM balls WHERE match_id=? AND seq>? ORDER BY seq", (mid, since)
     ).fetchall()
-    return [ball_msg(r) for r in rows]
+    prev_cache: dict[int, Optional[dict]] = {}
+    return [ball_msg(r, prev_sb_cache=prev_cache) for r in rows]
 
 
 def bucket_of(runs: int) -> int:
@@ -610,10 +692,8 @@ def build_scorecard(mid: str) -> dict:
     match_row = db.execute("SELECT name FROM matches WHERE id=?", (mid,)).fetchone()
     is_continuous = _is_cycle_match(mid)
     is_inn_done = innings_ended(mid, inn, sb) if inn > 0 else False
-    is_cyc_done = cycle_completed(mid, sb) if inn > 0 else False
     is_match_done = is_match_complete(mid, sb) if inn > 0 else False
-    target = match_target(mid, inn) if inn > 0 else None
-    result = match_result(mid, sb) if is_cyc_done else None
+    chase = chase_info(mid, sb)
     next_open = {"innings": 1, "over": 0}
     if last_row:
         if is_match_done:
@@ -642,13 +722,17 @@ def build_scorecard(mid: str) -> dict:
         "matchId": mid,
         "matchName": match_row["name"] if match_row else mid,
         "scoreboard": sb,
-        "cycle": _cycle_of(inn) if inn > 0 else 1,
-        "inningsInCycle": _innings_in_cycle(inn) if inn > 0 else 0,
+        "cycle": chase["cycle"],
+        "inningsInCycle": chase["inningsInCycle"],
         "continuous": is_continuous,
         "ended": is_inn_done,
         "matchEnded": is_match_done,
-        "target": target,
-        "result": result,
+        "totalBalls": chase["totalBalls"],
+        "target": chase["target"],
+        "runsNeeded": chase["runsNeeded"],
+        "ballsRemaining": chase["ballsRemaining"],
+        "requiredRunRate": chase["requiredRunRate"],
+        "result": chase["result"],
         "lastSeq": last_row["seq"] if last_row else 0,
         "nextOpen": next_open,
         "batters": batters,

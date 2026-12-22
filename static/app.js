@@ -16,6 +16,7 @@ const state = {
   chatIdOrder: [],
   cycle: 1,
   inningsInCycle: 0,
+  chase: null,
   scoreboard: { innings: 0, runs: 0, wickets: 0, overs: "0.0", legalBalls: 0, runRate: 0 },
   ws: null,
   wsOpenedOnce: false,
@@ -113,6 +114,7 @@ function saveCache() {
     const payload = {
       lastSeq: state.lastSeq,
       scoreboard: state.scoreboard,
+      chase: state.chase,
       balls: state.balls.slice(-40),
       savedAt: Date.now(),
     };
@@ -126,6 +128,11 @@ function loadCache() {
     if (!raw) return false;
     const c = JSON.parse(raw);
     if (c.scoreboard) state.scoreboard = c.scoreboard;
+    if (c.chase) {
+      state.chase = c.chase;
+      if (typeof c.chase.cycle === "number") state.cycle = c.chase.cycle;
+      if (typeof c.chase.inningsInCycle === "number") state.inningsInCycle = c.chase.inningsInCycle;
+    }
     if (Array.isArray(c.balls)) {
       state.balls = [];
       state.ballsBySeq.clear();
@@ -152,6 +159,45 @@ function setConnState(kind, label) {
   $("offline-banner").hidden = navigator.onLine;
 }
 
+function renderTargetBanner() {
+  const targetLine = $("target-line");
+  if (!targetLine) return;
+  const ch = state.chase;
+  const sb = state.scoreboard || {};
+  if (!ch) {
+    targetLine.hidden = true;
+    return;
+  }
+  const innInCycle = ch.inningsInCycle || state.inningsInCycle || sb.innings || 0;
+  if (ch.result) {
+    targetLine.hidden = false;
+    targetLine.textContent = ch.result;
+    return;
+  }
+  if (ch.target != null && innInCycle === 2) {
+    const totalBalls = Number.isInteger(ch.totalBalls) ? ch.totalBalls : 120;
+    const need = Number.isInteger(ch.runsNeeded)
+      ? Math.max(0, ch.runsNeeded)
+      : Math.max(0, Number(ch.target) - Number(sb.runs ?? 0));
+    const ballsLeft = Number.isInteger(ch.ballsRemaining)
+      ? Math.max(0, ch.ballsRemaining)
+      : Math.max(0, totalBalls - Number(sb.legalBalls ?? 0));
+    const rrr = typeof ch.requiredRunRate === "number"
+      ? ch.requiredRunRate
+      : (need === 0 ? 0 : (ballsLeft > 0 ? (need * 6) / ballsLeft : null));
+    const rrrTxt = rrr !== null ? ` · RRR ${Number(rrr).toFixed(2)}` : "";
+    targetLine.hidden = false;
+    targetLine.textContent = `Target ${ch.target} · Need ${need} run${need === 1 ? "" : "s"} off ${ballsLeft} ball${ballsLeft === 1 ? "" : "s"}${rrrTxt}`;
+    return;
+  }
+  if (ch.target != null) {
+    targetLine.hidden = false;
+    targetLine.textContent = `Target set: ${ch.target}`;
+    return;
+  }
+  targetLine.hidden = true;
+}
+
 function renderScoreboard(highlight = "") {
   const sb = state.scoreboard;
   const innLabel = sb.innings
@@ -165,6 +211,7 @@ function renderScoreboard(highlight = "") {
   $("score-overs").textContent = sb.overs ?? "0.0";
   $("score-rr").textContent = Number(sb.runRate ?? 0).toFixed(2);
   $("seq-chip").textContent = `seq #${state.lastSeq}`;
+  renderTargetBanner();
 
   const recent = state.balls.slice(-8);
   const strip = $("recent-strip");
@@ -261,8 +308,21 @@ function renderFeed(fullReset = false) {
 
 function renderScorecardTables(sc) {
   if (!sc) return;
-  if (typeof sc.cycle === "number") state.cycle = sc.cycle;
-  if (typeof sc.inningsInCycle === "number") state.inningsInCycle = sc.inningsInCycle;
+  const isFresh = typeof sc.lastSeq !== "number" || sc.lastSeq >= state.lastSeq;
+  if (isFresh) {
+    if (typeof sc.cycle === "number") state.cycle = sc.cycle;
+    if (typeof sc.inningsInCycle === "number") state.inningsInCycle = sc.inningsInCycle;
+    state.chase = {
+      cycle: sc.cycle ?? state.cycle,
+      inningsInCycle: sc.inningsInCycle ?? state.inningsInCycle,
+      totalBalls: sc.totalBalls ?? 120,
+      target: sc.target ?? null,
+      runsNeeded: sc.runsNeeded ?? null,
+      ballsRemaining: sc.ballsRemaining ?? null,
+      requiredRunRate: sc.requiredRunRate ?? null,
+      result: sc.result ?? null,
+    };
+  }
   if (sc.matchName) {
     $("match-title").textContent = sc.matchName;
   }
@@ -271,22 +331,7 @@ function renderScorecardTables(sc) {
       ? "5 / 10s · AI moderated"
       : "5 / 10s · Rule moderated";
   }
-  const targetLine = $("target-line");
-  const innInCycle = sc.inningsInCycle || sc.scoreboard?.innings || 0;
-  if (sc.result) {
-    targetLine.hidden = false;
-    targetLine.textContent = sc.result;
-  } else if (sc.target && innInCycle === 2) {
-    const need = Math.max(0, sc.target - (sc.scoreboard.runs ?? 0));
-    const ballsLeft = Math.max(0, 120 - (sc.scoreboard.legalBalls ?? 0));
-    targetLine.hidden = false;
-    targetLine.textContent = `Target ${sc.target} · Need ${need} run${need === 1 ? "" : "s"} off ${ballsLeft} ball${ballsLeft === 1 ? "" : "s"}`;
-  } else if (sc.target) {
-    targetLine.hidden = false;
-    targetLine.textContent = `Target set: ${sc.target}`;
-  } else {
-    targetLine.hidden = true;
-  }
+  renderTargetBanner();
   if (typeof sc.viewers === "number") {
     $("viewers-chip").hidden = false;
     $("viewers-chip").textContent = `${sc.viewers} live`;
@@ -516,6 +561,22 @@ function ingestBall(msg, isLive = true) {
   if (msg.score) {
     state.scoreboard = { innings: msg.innings, ...msg.score };
   }
+  if (msg.chase) {
+    state.chase = msg.chase;
+    if (typeof msg.chase.cycle === "number") state.cycle = msg.chase.cycle;
+    if (typeof msg.chase.inningsInCycle === "number") state.inningsInCycle = msg.chase.inningsInCycle;
+  } else if (state.chase && state.chase.target != null && state.chase.inningsInCycle === 2 && msg.score) {
+    // Fallback for older cached/minimal ball payloads: use integer legalBalls, never decimal overs
+    const totalBalls = Number.isInteger(state.chase.totalBalls) ? state.chase.totalBalls : 120;
+    const need = Math.max(0, Number(state.chase.target) - Number(msg.score.runs ?? 0));
+    const ballsLeft = Math.max(0, totalBalls - Number(msg.score.legalBalls ?? 0));
+    state.chase = {
+      ...state.chase,
+      runsNeeded: need,
+      ballsRemaining: ballsLeft,
+      requiredRunRate: need === 0 ? 0 : (ballsLeft > 0 ? Number(((need * 6) / ballsLeft).toFixed(2)) : null),
+    };
+  }
   renderScoreboard(isLive ? (msg.wicket ? "wicket" : "ball") : "");
   renderFeed();
   saveCache();
@@ -641,7 +702,8 @@ async function refreshScorecard() {
   const { res, data } = await api(`/api/matches/${encodeURIComponent(MATCH_ID)}/scorecard`);
   if (res.ok && data) {
     setLoadError("scorecard", false);
-    if (data.scoreboard) state.scoreboard = data.scoreboard;
+    const isFresh = typeof data.lastSeq !== "number" || data.lastSeq >= state.lastSeq;
+    if (isFresh && data.scoreboard) state.scoreboard = data.scoreboard;
     renderScorecardTables(data);
     renderScoreboard();
     if (!state.balls.length) renderFeed();
