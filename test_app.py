@@ -58,6 +58,7 @@ def reset_state():
         DELETE FROM preds;
         DELETE FROM chat;
         DELETE FROM summaries;
+        DELETE FROM ask_history;
         DELETE FROM users;
         DELETE FROM matches;
         INSERT INTO matches VALUES('demo', 'Krikbuzz XI vs Live XI');

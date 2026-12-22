@@ -137,6 +137,17 @@ CREATE TABLE IF NOT EXISTS summaries(
   ts REAL,
   PRIMARY KEY(match_id, innings)
 );
+CREATE TABLE IF NOT EXISTS ask_history(
+  id INTEGER PRIMARY KEY,
+  match_id TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  grounded INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ask_user ON ask_history(match_id, user_id, id);
 INSERT OR IGNORE INTO matches VALUES('demo', 'Krikbuzz XI vs Live XI');
 """)
 db.commit()
@@ -1597,14 +1608,46 @@ class AskReq(BaseModel):
 
 
 @app.post("/api/matches/{mid}/ask")
-async def ask(mid: str, a: AskReq, user=Depends(current_user)):
+async def ask(mid: str, a: AskReq, response: Response, user=Depends(current_user)):
     need_match(mid)
     _check_rate(_ask_hits, user["id"], limit=30, window=60.0, msg="ask rate limit exceeded; slow down slightly")
     q = a.question.strip()
     if not q or len(q) > 300:
         raise HTTPException(422, "question must be 1-300 characters")
     answer, grounded = ask_answer(mid, q)
-    return {"answer": answer, "grounded": grounded, "source": "sql" if grounded else "refusal"}
+    source = "sql" if grounded else "refusal"
+    now = time.time()
+    with db_immediate_tx():
+        db.execute(
+            "INSERT INTO ask_history(match_id, user_id, question, answer, grounded, source, ts) VALUES(?,?,?,?,?,?,?)",
+            (mid, user["id"], q, answer, int(grounded), source, now),
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return {"answer": answer, "grounded": grounded, "source": source}
+
+
+@app.get("/api/matches/{mid}/ask")
+async def ask_history(mid: str, response: Response, limit: int = 50, user=Depends(current_user)):
+    need_match(mid)
+    response.headers["Cache-Control"] = "no-store"
+    rows = db.execute(
+        "SELECT id, question, answer, grounded, source, ts FROM ask_history "
+        "WHERE match_id=? AND user_id=? ORDER BY id DESC LIMIT ?",
+        (mid, user["id"], max(1, min(limit, 100))),
+    ).fetchall()
+    return {
+        "history": [
+            {
+                "id": r["id"],
+                "question": r["question"],
+                "answer": r["answer"],
+                "grounded": bool(r["grounded"]),
+                "source": r["source"],
+                "ts": r["ts"],
+            }
+            for r in reversed(rows)
+        ]
+    }
 
 
 # ---------------------------------------------------------------- WebSocket

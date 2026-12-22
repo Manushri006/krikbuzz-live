@@ -29,6 +29,8 @@ const state = {
   recognition: null,
   listening: false,
   predUserEdited: false,
+  authGen: 0,
+  lastAskUserId: null,
   loadErrors: new Set(),
 };
 
@@ -394,6 +396,13 @@ function updateAuthUI() {
   $("simulate-btn").hidden = !isAdmin;
   $("simulate-over-btn").hidden = !isAdmin;
 
+  const curUid = state.user?.id ?? null;
+  if (curUid !== state.lastAskUserId) {
+    state.authGen += 1;
+    state.lastAskUserId = curUid;
+    resetAskUI();
+  }
+
   if (state.user) {
     btn.textContent = state.user.name;
     btn.classList.remove("btn-primary");
@@ -409,6 +418,7 @@ function updateAuthUI() {
     document.querySelector(".auth-switch").hidden = true;
     $("auth-dialog-title").textContent = "Account";
     refreshMyPredictions();
+    refreshAskHistory();
   } else {
     btn.textContent = "Sign in";
     btn.classList.add("btn-primary");
@@ -421,6 +431,7 @@ function updateAuthUI() {
     document.querySelector(".auth-switch").hidden = false;
     setAuthMode(state.authMode);
     $("my-preds-wrap").hidden = true;
+    $("my-preds-list").innerHTML = "";
   }
 }
 
@@ -764,6 +775,7 @@ $("logout-btn").addEventListener("click", () => {
   setLoadError("predictions", false);
   $("my-preds-list").innerHTML = "";
   $("pred-msg").textContent = "";
+  resetAskUI();
   updateAuthUI();
   authDialog.close();
   showToast("Signed out");
@@ -922,17 +934,75 @@ $("chat-form").addEventListener("submit", async (e) => {
 });
 
 // ---------------------------------------------------------------- Ask the Match + Voice (Bonus)
+const ASK_EMPTY_HTML = `<p class="empty-state">Ask any stat question (or tap the mic). Answers come strictly from recorded balls — never guessed.</p>`;
+
+function resetAskUI() {
+  const list = $("ask-list");
+  if (list) list.innerHTML = ASK_EMPTY_HTML;
+  const input = $("ask-input");
+  if (input) input.value = "";
+  const msg = $("ask-msg");
+  if (msg) msg.textContent = "";
+  const send = $("ask-send");
+  if (send) send.disabled = false;
+  setLoadError("ask", false);
+  if ("speechSynthesis" in window) {
+    try { window.speechSynthesis.cancel(); } catch { /* ignore */ }
+  }
+  if (state.listening && state.recognition) {
+    try { state.recognition.stop(); } catch { /* ignore */ }
+  }
+}
+
+function appendAskEntry(entry) {
+  const list = $("ask-list");
+  const empty = list.querySelector(".empty-state");
+  if (empty) empty.remove();
+  const item = document.createElement("div");
+  item.className = "qa-item";
+  const ansCls = entry.grounded ? "qa-a" : "qa-a refusal";
+  const badge = entry.grounded ? "Verified from SQL ball data" : "Refused — not in match data";
+  item.innerHTML = `<div class="qa-q">${escapeHtml(entry.question)}</div><div class="${ansCls}">${escapeHtml(entry.answer)}<br><span class="qa-badge">${badge}</span></div>`;
+  list.appendChild(item);
+  list.scrollTop = list.scrollHeight;
+}
+
+async function refreshAskHistory() {
+  if (!state.token || !state.user) {
+    resetAskUI();
+    return;
+  }
+  const reqGen = state.authGen;
+  const reqUserId = state.user.id;
+  const { res, data } = await api(`/api/matches/${encodeURIComponent(MATCH_ID)}/ask?limit=50`);
+  if (state.authGen !== reqGen || state.user?.id !== reqUserId) return;
+  if (res.ok && data && Array.isArray(data.history)) {
+    setLoadError("ask", false);
+    const list = $("ask-list");
+    list.innerHTML = "";
+    if (!data.history.length) {
+      list.innerHTML = ASK_EMPTY_HTML;
+    } else {
+      data.history.forEach(appendAskEntry);
+    }
+  } else if (res.status !== 401) {
+    setLoadError("ask", true, data?.detail || "Unable to load your Ask the Match history.");
+  }
+}
+
 async function submitAsk(questionText) {
   const q = questionText.trim();
   if (!q) return;
   const msgEl = $("ask-msg");
-  if (!state.token) {
+  if (!state.token || !state.user) {
     msgEl.className = "form-msg error";
     msgEl.textContent = "Sign in to ask the match.";
     openAuthDialog();
     return;
   }
 
+  const reqGen = state.authGen;
+  const reqUserId = state.user.id;
   const list = $("ask-list");
   const empty = list.querySelector(".empty-state");
   if (empty) empty.remove();
@@ -948,6 +1018,8 @@ async function submitAsk(questionText) {
     method: "POST",
     body: JSON.stringify({ question: q }),
   });
+  // Discard stale responses if user logged out or switched accounts mid-request
+  if (state.authGen !== reqGen || state.user?.id !== reqUserId) return;
   $("ask-send").disabled = false;
 
   const ansEl = item.querySelector(".qa-a");
