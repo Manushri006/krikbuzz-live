@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Krikbuzz Live icon">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a2e22"/>
+      <stop offset="100%" stop-color="#07130f"/>
+    </linearGradient>
+    <linearGradient id="ball" x1="0.2" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0%" stop-color="#ff5a5f"/>
+      <stop offset="100%" stop-color="#b91c1c"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <circle cx="64" cy="64" r="38" fill="url(#ball)"/>
+  <path d="M40 35 C58 55, 70 73, 88 93" stroke="#fef2f2" stroke-width="4" stroke-dasharray="6 6" fill="none" stroke-linecap="round"/>
+  <path d="M35 41 C53 61, 65 79, 83 99" stroke="#fecaca" stroke-width="2.5" stroke-dasharray="4 6" fill="none" stroke-linecap="round" opacity="0.85"/>
+  <circle cx="96" cy="30" r="10" fill="#10b981"/>
+  <circle cx="96" cy="30" r="15" fill="#10b981" opacity="0.28"/>
+</svg>

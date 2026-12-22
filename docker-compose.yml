@@ -1,0 +1,85 @@
+# G1 multi-instance production deployment: Redis + 2 Krikbuzz Live API instances
+# Usage:
+#   1. Copy .env.example to .env and set strong SECRET, ADMIN_EMAIL, ADMIN_PASSWORD
+#   2. docker compose up -d --build
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api-1:
+    build: .
+    restart: unless-stopped
+    environment:
+      - ENV=production
+      - SECRET=${SECRET:?Set SECRET in .env (min 16 chars)}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:?Set ADMIN_EMAIL in .env}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env (min 8 chars)}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - REDIS_URL=redis://redis:6379/0
+      - SIM=1
+      - SIM_INTERVAL=${SIM_INTERVAL:-2.0}
+      - MAX_INNINGS=${MAX_INNINGS:-2}
+      - DB_PATH=/data/krikbuzz.db
+      - LLM_URL=${LLM_URL:-}
+      - LLM_KEY=${LLM_KEY:-}
+      - LLM_MODEL=${LLM_MODEL:-llama-3.1-8b-instant}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+    volumes:
+      - krikbuzz_data:/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  api-2:
+    build: .
+    restart: unless-stopped
+    environment:
+      - ENV=production
+      - SECRET=${SECRET:?Set SECRET in .env (min 16 chars)}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:?Set ADMIN_EMAIL in .env}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env (min 8 chars)}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - REDIS_URL=redis://redis:6379/0
+      - SIM=0
+      - MAX_INNINGS=${MAX_INNINGS:-2}
+      - DB_PATH=/data/krikbuzz.db
+      - LLM_URL=${LLM_URL:-}
+      - LLM_KEY=${LLM_KEY:-}
+      - LLM_MODEL=${LLM_MODEL:-llama-3.1-8b-instant}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
+    volumes:
+      - krikbuzz_data:/data
+    ports:
+      - "8001:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  krikbuzz_data:
+  redis_data:

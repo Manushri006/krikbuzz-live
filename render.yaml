@@ -1,0 +1,35 @@
+# Render Blueprint — single-instance HTTPS/WSS deployment
+# Note: Free plan uses ephemeral disk; attach a persistent disk (Starter plan)
+# or migrate DB_PATH to Postgres for durable restarts.
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: ENV
+        value: production
+      - key: SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: SIM
+        value: "1"
+      - key: SIM_INTERVAL
+        value: "2.0"
+      - key: MAX_INNINGS
+        value: "2"
+      - key: DB_PATH
+        value: /tmp/krikbuzz.db
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LLM_URL
+        sync: false
+      - key: LLM_KEY
+        sync: false
