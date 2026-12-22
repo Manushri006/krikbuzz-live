@@ -59,11 +59,13 @@ _SECRET_EPHEMERAL = not bool(os.getenv("SECRET"))
 SECRET = os.getenv("SECRET") or secrets.token_hex(32)  # set shared SECRET when running >1 instance
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 SIM_ON = os.getenv("SIM", "1") == "1"
-SIM_INTERVAL = float(os.getenv("SIM_INTERVAL", "2.0"))
+SIM_INTERVAL = min(max(float(os.getenv("SIM_INTERVAL", "2.0")), 0.1), 3.0)
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
 BUCKETS = ["0-5", "6-10", "11+"]
 OVERS = 20
 MAX_INNINGS = int(os.getenv("MAX_INNINGS", "2"))
+DEMO_MATCH_ID = "demo"
+DEMO_CYCLE = os.getenv("DEMO_CYCLE", "1") == "1"
 
 # ---------------------------------------------------------------- database
 if DB_PATH != ":memory:":
@@ -357,50 +359,90 @@ def ended(sb: dict) -> bool:
     return sb["legalBalls"] >= OVERS * 6 or sb["wickets"] >= 10
 
 
+def _is_cycle_match(mid: str) -> bool:
+    return mid == DEMO_MATCH_ID and DEMO_CYCLE
+
+
+def _cycle_of(inn: int) -> int:
+    return ((inn - 1) // MAX_INNINGS) + 1 if inn >= 1 else 1
+
+
+def _innings_in_cycle(inn: int) -> int:
+    return ((inn - 1) % MAX_INNINGS) + 1 if inn >= 1 else 0
+
+
 def match_ended(sb: dict) -> bool:
     return sb["innings"] >= MAX_INNINGS and ended(sb)
 
 
-def match_target(mid: str) -> Optional[int]:
+def match_target(mid: str, for_inn: Optional[int] = None) -> Optional[int]:
     if MAX_INNINGS < 2:
         return None
-    has_inn1 = db.execute("SELECT 1 FROM balls WHERE match_id=? AND innings=1 LIMIT 1", (mid,)).fetchone()
-    if not has_inn1:
+    if for_inn is None:
+        for_inn = scoreboard(mid)["innings"]
+    if for_inn < 1:
         return None
-    sb1 = scoreboard(mid, 1)
-    if not ended(sb1):
-        return None
-    return sb1["runs"] + 1
+    iic = _innings_in_cycle(for_inn)
+    if iic == 2:
+        prev_inn = for_inn - 1
+        has_prev = db.execute(
+            "SELECT 1 FROM balls WHERE match_id=? AND innings=? LIMIT 1", (mid, prev_inn)
+        ).fetchone()
+        if not has_prev:
+            return None
+        sb_prev = scoreboard(mid, prev_inn)
+        if not ended(sb_prev):
+            return None
+        return sb_prev["runs"] + 1
+    if iic == 1:
+        sb_cur = scoreboard(mid, for_inn)
+        if ended(sb_cur):
+            return sb_cur["runs"] + 1
+    return None
 
 
 def target_chased(mid: str, sb: Optional[dict] = None) -> bool:
     if sb is None:
         sb = scoreboard(mid)
-    if sb["innings"] != 2 or MAX_INNINGS != 2:
+    if MAX_INNINGS != 2 or _innings_in_cycle(sb["innings"]) != 2:
         return False
-    target = match_target(mid)
+    target = match_target(mid, sb["innings"])
     return target is not None and sb["runs"] >= target
+
+
+def innings_ended(mid: str, inn: int, sb: Optional[dict] = None) -> bool:
+    if sb is None:
+        sb = scoreboard(mid, inn)
+    return ended(sb) or target_chased(mid, sb)
+
+
+def cycle_completed(mid: str, sb: Optional[dict] = None) -> bool:
+    if sb is None:
+        sb = scoreboard(mid)
+    return sb["innings"] >= 1 and _innings_in_cycle(sb["innings"]) >= MAX_INNINGS and innings_ended(mid, sb["innings"], sb)
 
 
 def is_match_complete(mid: str, sb: Optional[dict] = None) -> bool:
     if sb is None:
         sb = scoreboard(mid)
+    if _is_cycle_match(mid):
+        return False
     return match_ended(sb) or target_chased(mid, sb)
 
 
 def match_result(mid: str, sb: Optional[dict] = None) -> Optional[str]:
     if sb is None:
         sb = scoreboard(mid)
-    if not is_match_complete(mid, sb):
+    if not cycle_completed(mid, sb):
         return None
-    if MAX_INNINGS != 2 or sb["innings"] < 2:
+    if MAX_INNINGS != 2 or _innings_in_cycle(sb["innings"]) < 2:
         return f"Innings {sb['innings']} completed on {sb['runs']}/{sb['wickets']}."
-    sb1 = scoreboard(mid, 1)
-    if sb["runs"] > sb1["runs"]:
+    sb_prev = scoreboard(mid, sb["innings"] - 1)
+    if sb["runs"] > sb_prev["runs"]:
         wkts_left = max(0, 10 - sb["wickets"])
-        return f"Chasing side won by {wkts_left} wicket{'s' if wkts_left != 1 else ''} (target {sb1['runs'] + 1})."
-    if sb["runs"] < sb1["runs"]:
-        margin = sb1["runs"] - sb["runs"]
+        return f"Chasing side won by {wkts_left} wicket{'s' if wkts_left != 1 else ''} (target {sb_prev['runs'] + 1})."
+    if sb["runs"] < sb_prev["runs"]:
+        margin = sb_prev["runs"] - sb["runs"]
         return f"Defending side won by {margin} run{'s' if margin != 1 else ''}."
     return f"Match tied at {sb['runs']}."
 
@@ -555,17 +597,23 @@ def build_scorecard(mid: str) -> dict:
         "SELECT seq, innings, over FROM balls WHERE match_id=? ORDER BY seq DESC LIMIT 1", (mid,)
     ).fetchone()
     match_row = db.execute("SELECT name FROM matches WHERE id=?", (mid,)).fetchone()
+    is_continuous = _is_cycle_match(mid)
+    is_inn_done = innings_ended(mid, inn, sb) if inn > 0 else False
+    is_cyc_done = cycle_completed(mid, sb) if inn > 0 else False
     is_match_done = is_match_complete(mid, sb) if inn > 0 else False
-    target = match_target(mid)
-    result = match_result(mid, sb) if is_match_done else None
+    target = match_target(mid, inn) if inn > 0 else None
+    result = match_result(mid, sb) if is_cyc_done else None
     next_open = {"innings": 1, "over": 0}
     if last_row:
         if is_match_done:
             next_open = None
-        elif ended(sb):
+        elif is_inn_done:
             next_open = {"innings": last_row["innings"] + 1, "over": 0}
         elif last_row["over"] + 1 >= OVERS:
-            next_open = None if last_row["innings"] >= MAX_INNINGS else {"innings": last_row["innings"] + 1, "over": 0}
+            if not is_continuous and last_row["innings"] >= MAX_INNINGS:
+                next_open = None
+            else:
+                next_open = {"innings": last_row["innings"] + 1, "over": 0}
         else:
             next_open = {"innings": last_row["innings"], "over": last_row["over"] + 1}
 
@@ -583,7 +631,10 @@ def build_scorecard(mid: str) -> dict:
         "matchId": mid,
         "matchName": match_row["name"] if match_row else mid,
         "scoreboard": sb,
-        "ended": (ended(sb) or is_match_done) if inn > 0 else False,
+        "cycle": _cycle_of(inn) if inn > 0 else 1,
+        "inningsInCycle": _innings_in_cycle(inn) if inn > 0 else 0,
+        "continuous": is_continuous,
+        "ended": is_inn_done,
         "matchEnded": is_match_done,
         "target": target,
         "result": result,
@@ -935,6 +986,8 @@ def deliver(
     sb = {"innings": inn, **fmt_score(cr + runs, cw + int(wicket), cl + legal)}
     is_chased = target_chased(mid, sb)
     is_end = ended(sb) or is_chased
+    is_cycle_end = is_end and _innings_in_cycle(inn) >= MAX_INNINGS
+    is_match_done = is_cycle_end and not _is_cycle_match(mid)
     over_done = bool(legal and (cl + 1) % 6 == 0)
 
     if over_done or is_end:
@@ -942,7 +995,6 @@ def deliver(
             "SELECT COALESCE(SUM(runs),0) FROM balls WHERE match_id=? AND innings=? AND over=?",
             (mid, inn, over),
         ).fetchone()[0]
-        is_match_done = is_match_complete(mid, sb)
         hub.publish(
             mid,
             {
@@ -954,7 +1006,9 @@ def deliver(
                 "nextInnings": None if is_match_done else (inn + 1 if is_end else inn),
                 "nextOver": None if is_match_done else (0 if is_end else over + 1),
                 "matchEnded": is_match_done,
-                "result": match_result(mid, sb) if is_match_done else None,
+                "cycleCompleted": is_cycle_end,
+                "cycle": _cycle_of(inn + 1) if (is_cycle_end and _is_cycle_match(mid)) else _cycle_of(inn),
+                "result": match_result(mid, sb) if is_cycle_end else None,
             },
         )
         if settle(mid, inn, is_end):
@@ -986,7 +1040,12 @@ def sim_ball(mid: str) -> dict:
     sb = scoreboard(mid)
     if is_match_complete(mid, sb):
         raise ValueError("match completed")
-    inn = 1 if sb["innings"] == 0 else sb["innings"] + (1 if ended(sb) else 0)
+    if sb["innings"] == 0:
+        inn = 1
+    elif innings_ended(mid, sb["innings"], sb):
+        inn = sb["innings"] + 1
+    else:
+        inn = sb["innings"]
     prev = sb if inn == sb["innings"] else {"legalBalls": 0, "wickets": 0}
     w, over = prev["wickets"], prev["legalBalls"] // 6
     batter = random.choice(BAT[min(w, len(BAT) - 2): min(w, len(BAT) - 2) + 2])
@@ -1005,11 +1064,12 @@ def sim_ball(mid: str) -> dict:
 async def sim_loop():
     while True:
         try:
-            if is_match_complete("demo"):
+            if not _is_cycle_match(DEMO_MATCH_ID) and is_match_complete(DEMO_MATCH_ID):
                 return
-            sim_ball("demo")
+            sim_ball(DEMO_MATCH_ID)
         except ValueError:
-            return
+            if not _is_cycle_match(DEMO_MATCH_ID):
+                return
         except Exception as e:
             print("sim error:", e)
         await asyncio.sleep(SIM_INTERVAL)
@@ -1251,7 +1311,7 @@ async def predict(mid: str, p: PredReq, user=Depends(current_user)):
     need_match(mid)
     if p.bucket not in BUCKETS or not (0 <= p.over < OVERS) or p.innings < 1:
         raise HTTPException(422, "bucket must be 0-5, 6-10 or 11+; over 0-19; innings >= 1")
-    if p.innings > MAX_INNINGS:
+    if not _is_cycle_match(mid) and p.innings > MAX_INNINGS:
         raise HTTPException(422, f"innings must be between 1 and {MAX_INNINGS}")
     sb = scoreboard(mid)
     if is_match_complete(mid, sb):
@@ -1260,7 +1320,7 @@ async def predict(mid: str, p: PredReq, user=Depends(current_user)):
         "SELECT innings, over FROM balls WHERE match_id=? ORDER BY seq DESC LIMIT 1", (mid,)
     ).fetchone()
     if last:
-        if p.innings < last["innings"] or (p.innings == last["innings"] and ended(scoreboard(mid, last["innings"]))):
+        if p.innings < last["innings"] or (p.innings == last["innings"] and innings_ended(mid, last["innings"])):
             raise HTTPException(409, "innings already completed: predictions are locked")
         if (p.innings, p.over) <= (last["innings"], last["over"]):
             raise HTTPException(409, "over already started: predictions are locked")

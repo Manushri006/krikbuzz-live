@@ -14,6 +14,8 @@ const state = {
   renderedFeedSeqs: new Set(),
   chatIds: new Set(),
   chatIdOrder: [],
+  cycle: 1,
+  inningsInCycle: 0,
   scoreboard: { innings: 0, runs: 0, wickets: 0, overs: "0.0", legalBalls: 0, runRate: 0 },
   ws: null,
   wsOpenedOnce: false,
@@ -150,7 +152,12 @@ function setConnState(kind, label) {
 
 function renderScoreboard(highlight = "") {
   const sb = state.scoreboard;
-  $("innings-label").textContent = sb.innings ? `Innings ${sb.innings}` : "Pre-match";
+  const innLabel = sb.innings
+    ? (state.cycle && state.cycle > 1 && state.inningsInCycle
+      ? `Cycle ${state.cycle} · Innings ${state.inningsInCycle}`
+      : `Innings ${sb.innings}`)
+    : "Pre-match";
+  $("innings-label").textContent = innLabel;
   $("score-runs").textContent = sb.runs ?? 0;
   $("score-wkts").textContent = sb.wickets ?? 0;
   $("score-overs").textContent = sb.overs ?? "0.0";
@@ -252,6 +259,8 @@ function renderFeed(fullReset = false) {
 
 function renderScorecardTables(sc) {
   if (!sc) return;
+  if (typeof sc.cycle === "number") state.cycle = sc.cycle;
+  if (typeof sc.inningsInCycle === "number") state.inningsInCycle = sc.inningsInCycle;
   if (sc.matchName) {
     $("match-title").textContent = sc.matchName;
   }
@@ -261,10 +270,11 @@ function renderScorecardTables(sc) {
       : "5 / 10s · Rule moderated";
   }
   const targetLine = $("target-line");
+  const innInCycle = sc.inningsInCycle || sc.scoreboard?.innings || 0;
   if (sc.result) {
     targetLine.hidden = false;
     targetLine.textContent = sc.result;
-  } else if (sc.target && sc.scoreboard?.innings === 2) {
+  } else if (sc.target && innInCycle === 2) {
     const need = Math.max(0, sc.target - (sc.scoreboard.runs ?? 0));
     const ballsLeft = Math.max(0, 120 - (sc.scoreboard.legalBalls ?? 0));
     targetLine.hidden = false;

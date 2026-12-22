@@ -114,7 +114,8 @@ def test_noball_boundaries_counted_in_scorecard_summary_and_ask():
         assert "1 four(s), 1 six(es)" in bat_ans
 
 
-def test_target_chase_ends_match_and_settles_partial_over():
+def test_target_chase_ends_match_and_settles_partial_over(monkeypatch):
+    monkeypatch.setattr(A, "DEMO_CYCLE", False)
     reset_state()
     with TestClient(A.app) as c:
         fan = signup(c, "chase@x.com", "Chaser")

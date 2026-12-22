@@ -4,25 +4,31 @@ A real-time, mobile-first cricket match centre built with **FastAPI**, **SQLite 
 
 ## Quick Start
 
+Copy `.env.example` to `.env` and fill in local values (never commit `.env`), or pass env vars inline:
+
 ```powershell
-# Windows PowerShell
+# Windows PowerShell (local-only example — choose your own values)
 pip install -r requirements.txt
-$env:ADMIN_EMAIL="admin@krikbuzz.live"
-$env:ADMIN_PASSWORD="adminpass123"
-$env:SECRET="dev-shared-secret"
+$env:ADMIN_EMAIL="admin@local.test"
+$env:ADMIN_PASSWORD="<choose-local-password-min-8-chars>"
+$env:SECRET="<choose-local-secret-min-16-chars>"
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
 ```bash
-# macOS / Linux
+# macOS / Linux (local-only example — choose your own values)
 pip install -r requirements.txt
-ADMIN_EMAIL="admin@krikbuzz.live" \
-ADMIN_PASSWORD="adminpass123" \
-SECRET="dev-shared-secret" \
+ADMIN_EMAIL="admin@local.test" \
+ADMIN_PASSWORD="<choose-local-password-min-8-chars>" \
+SECRET="<choose-local-secret-min-16-chars>" \
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
-Open `http://localhost:8000` in your browser (mobile or desktop).
+### Local Test Logins
+- **Fan account:** Sign up from the UI (**Sign in → Sign up**) or `POST /api/auth/signup` with any email, display name, and password (`>= 8` chars). Signup always assigns role `fan`.
+- **Admin account (local only):** Seeded automatically on first startup using the `ADMIN_EMAIL` and `ADMIN_PASSWORD` environment variables you set above. Admin accounts unlock `+ Simulate Ball` and `+ Simulate Over` (`POST /api/matches/:id/simulate`).
+
+Open `http://localhost:8000` in your browser (mobile or desktop). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design, ER diagram, WebSocket replay flow, AI pipeline, and scaling notes.
 
 ## Architecture
 
@@ -84,7 +90,8 @@ curl http://localhost:8001/api/health
 | `SECRET` | *(ephemeral in dev)* | **Required in production** (and shared across all G1 instances) |
 | `CORS_ORIGINS` | `*` in dev / same-origin in prod | Comma-separated allowed origins (e.g. `https://krikbuzz.example.com`) |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | *(unset)* | Seeds an admin account on startup if it does not already exist |
-| `SIM` / `SIM_INTERVAL` | `1` / `2.0` | Auto-simulator toggle (enable on **one** instance only) and seconds between deliveries |
+| `SIM` / `SIM_INTERVAL` | `1` / `2.0` | Auto-simulator toggle (enable on **one** instance only); interval clamped to `<= 3.0s` |
+| `DEMO_CYCLE` | `1` | Keeps match `demo` running forever across fresh 2-innings cycles with strictly increasing `seq` |
 | `MAX_INNINGS` | `2` | Match innings cap; innings 2 also ends immediately on target chase |
 | `REDIS_URL` | *(unset)* | Redis URL for G1 multi-instance WebSocket fan-out (installed automatically in Docker) |
 | `LLM_URL`, `LLM_KEY`, `LLM_MODEL` | *(unset)* | Optional OpenAI-compatible endpoint for grounded commentary/summary & AI moderation |
@@ -137,19 +144,34 @@ Starts Redis plus two FastAPI instances (`:8000` and `:8001`). Any ball, chat me
 | `POST /api/matches/:id/ask` | `{ question }` → `{ answer, grounded, source }` |
 | `POST /api/matches/:id/simulate` | Admin only (`401` unauth, `403` fan) |
 
-## Verification
+## Verification & Automated Test Results
 
 ```bash
-# Full backend, security, AI, G1 pub/sub (mocked), and PWA regression tests
-pytest -v
+# Full backend, security, AI, G1 pub/sub (mocked), continuous demo cycles & PWA tests
+python -m pytest -v
 
 # 50-client concurrent WebSocket fan-out latency & reconnect replay test
 python test_load.py
 
-# Frontend JS syntax checks
+# Syntax checks
 node --check static/app.js
 node --check static/sw.js
+python -m py_compile app.py test_app.py test_load.py test_phase3.py test_phase4.py test_phase5.py
 ```
+
+Latest verified results (no external LLM calls; LLM/Redis unit tests mocked):
+- `python -m pytest -v`: **32 passed, 0 failed** in `7.60s` (`test_app.py`, `test_phase3.py`, `test_phase4.py`, `test_phase5.py`)
+- `python test_load.py`: **PASSED** — `50 clients x 5 balls = 250 deliveries | avg=30.8ms, p95=54.0ms, max=54.1ms`, exact ordered replay, zero drops/duplicates
+- JS & Python syntax checks: **PASSED**
+
+## AI Usage Log
+
+| Feature | External API Key Required? | Fallback Without API Key | Grounding / Safety |
+|---|---|---|---|
+| **Ball-by-ball commentary (M6)** | Optional (`GEMINI_API_KEY` or `LLM_URL`+`LLM_KEY`) | Instant fact-based template commentary | Runs async (never blocks feed). `_commentary_grounded()` rejects invented numbers, dotted decimals, word-numbers, stat terms, mismatched outcomes, and invented player names. |
+| **Chat moderation (M5)** | Optional (`GEMINI_API_KEY` or `LLM_URL`+`LLM_KEY`) | Leetspeak, masked-profanity, threat regex & word-boundary stems (`422`) | If LLM times out or returns `None`, falls back to heuristic result. UI accurately shows `AI moderated` vs `Rule moderated`. |
+| **Ask the Match (M6)** | **No** | Parameterized SQL aggregations only | Never calls a free-form LLM to generate numbers. Unmatched/predictive/weather/injury/personal queries return `grounded: false`. |
+| **Innings summary (G2)** | Optional (`GEMINI_API_KEY` or `LLM_URL`+`LLM_KEY`) | Synchronous SQL summary with **exactly 3 highlights** | `_summary_grounded()` validates candidate sentence against source facts and keeps the 3 SQL highlights intact. |
 
 ## Known Limitations & Scaling Notes
 

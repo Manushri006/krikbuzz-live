@@ -24,6 +24,8 @@ import pytest
 from fastapi.testclient import TestClient
 import app as A
 
+_REAL_LLM_SYNC = A._llm_sync
+
 
 @pytest.fixture(autouse=True)
 def isolate_llm(monkeypatch):
@@ -334,7 +336,8 @@ def test_predictions_after_innings_end_and_partial_over_actual_bucket():
         assert inn1_p["actualBucket"] == "0-5"
 
 
-def test_simulator_stops_at_max_innings():
+def test_simulator_stops_at_max_innings(monkeypatch):
+    monkeypatch.setattr(A, "DEMO_CYCLE", False)
     reset_state()
     with TestClient(A.app) as c:
         admin_tok = c.post("/api/auth/login", json={"email": "admin@k.com", "password": "adminpass1"}).json()["token"]
@@ -466,3 +469,107 @@ def test_llm_moderation_mock(monkeypatch):
         r2 = c.post("/api/matches/demo/chat", headers=H(fan), json={"text": "great bowling spell"})
         assert r2.status_code == 200
         assert len(c.get("/api/matches/demo/chat").json()["messages"]) == 1
+
+
+def test_demo_continuous_cycles_replay_preds_and_summaries():
+    reset_state()
+    with TestClient(A.app) as c:
+        fan = signup(c, "cycle@x.com", "CycleFan")
+        assert A.SIM_INTERVAL <= 3.0
+
+        # Cycle 1: Innings 1 (10 wickets, 10 runs) -> target 11
+        assert c.post("/api/matches/demo/predictions", headers=H(fan), json={"innings": 2, "over": 0, "bucket": "11+"}).status_code == 200
+        for i in range(10):
+            A.deliver("demo", 1, A.BAT[i], "Bumrah", 1, "", 0, True)
+        # Innings 2: chase target in 2 sixes (12/0 >= 11)
+        A.deliver("demo", 2, "Rohit", "Starc", 6, "", 0, False)
+        A.deliver("demo", 2, "Rohit", "Starc", 6, "", 0, False)
+
+        sc1 = c.get("/api/matches/demo/scorecard").json()
+        assert sc1["continuous"] is True
+        assert sc1["matchEnded"] is False
+        assert sc1["cycle"] == 1
+        assert sc1["result"] == "Chasing side won by 10 wickets (target 11)."
+        assert sc1["nextOpen"] == {"innings": 3, "over": 0}
+        assert sc1["lastSeq"] == 12
+
+        # Predict Cycle 2 opening over (innings 3, over 0)
+        assert c.post("/api/matches/demo/predictions", headers=H(fan), json={"innings": 3, "over": 0, "bucket": "0-5"}).status_code == 200
+
+        # Simulator MUST NOT stop after Cycle 1 — rolls into Cycle 2 (innings 3)
+        b_c2 = A.sim_ball("demo")
+        assert b_c2["innings"] == 3
+        assert b_c2["seq"] == 13
+        assert b_c2["over"] == 0 and b_c2["ball"] in (0, 1)
+
+        # Complete Cycle 2 (innings 3 & 4) -> rolls into Cycle 3 (innings 5)
+        for i in range(10):
+            A.deliver("demo", 3, A.BAT[i], "Cummins", 0, "", 0, True)
+        for i in range(10):
+            A.deliver("demo", 4, A.BAT[i], "Zampa", 0, "", 0, True)
+        b_c3 = A.sim_ball("demo")
+        assert b_c3["innings"] == 5
+        assert b_c3["seq"] == 34
+
+        # Verify strictly increasing seq across all 3 cycles via WebSocket replay
+        with c.websocket_connect("/ws?matchId=demo&since=10") as ws:
+            got = [ws.receive_json()["seq"] for _ in range(24)]
+            assert got == list(range(11, 35))
+
+        # Every completed innings has a summary with EXACTLY 3 highlights
+        sums = c.get("/api/matches/demo/summaries").json()["summaries"]
+        assert {s["innings"] for s in sums} == {1, 2, 3, 4}
+        assert all(len(s["highlights"]) == 3 for s in sums)
+
+        # Predictions across Cycle 1 & Cycle 2 both settled properly
+        preds = {(p["innings"], p["over"]): p for p in c.get("/api/matches/demo/predictions", headers=H(fan)).json()["predictions"]}
+        assert preds[(2, 0)]["status"] == "scored" and preds[(2, 0)]["points"] == 10
+        assert preds[(3, 0)]["status"] == "scored" and preds[(3, 0)]["points"] in (0, 3, 10)
+
+
+def test_configured_llm_providers_and_fallback(monkeypatch):
+    """Test both OpenAI-compatible and Gemini REST paths plus timeout/error fallback (mocked HTTP)."""
+    import io
+    import json as _json
+    import urllib.request
+
+    # Restore real _llm_sync for this test (urllib.request.urlopen is mocked — zero network calls!)
+    monkeypatch.setattr(A, "_llm_sync", _REAL_LLM_SYNC)
+
+    class FakeResp:
+        def __init__(self, body: dict):
+            self._b = _json.dumps(body).encode()
+        def read(self):
+            return self._b
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    # 1. OpenAI-compatible path
+    monkeypatch.setenv("LLM_URL", "https://mock-llm.local/v1/chat/completions")
+    monkeypatch.setenv("LLM_KEY", "fake-openai-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=4: FakeResp({"choices": [{"message": {"content": "Rohit drives Starc for 4!"}}]}),
+    )
+    assert A._llm_sync("sys", "usr") == "Rohit drives Starc for 4!"
+
+    # 2. Gemini REST path
+    monkeypatch.delenv("LLM_URL", raising=False)
+    monkeypatch.delenv("LLM_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=4: FakeResp({"candidates": [{"content": {"parts": [{"text": "BLOCK"}]}}]}),
+    )
+    assert A._llm_sync("sys", "usr") == "BLOCK"
+
+    # 3. Network failure/timeout falls back gracefully to None (never raises or blocks)
+    def boom(*a, **kw):
+        raise TimeoutError("mock timeout")
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    assert A._llm_sync("sys", "usr") is None
